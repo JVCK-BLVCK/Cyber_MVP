@@ -48,7 +48,7 @@ jobs:
             # depth: 1 fetches only the latest commit (shallow clone) — faster
             # than fetching the full git history which CI never needs.
             - name: Checkout code
-              uses: actions/checkout@v4
+              uses: actions/checkout@v4.2.2
               with:
                 fetch-depth: 1
 
@@ -139,7 +139,7 @@ jobs:
 
         steps:
             - name: Checkout code
-              uses: actions/checkout@v4
+              uses: actions/checkout@v4.2.2
 
             - name: Set up Python
               uses: actions/setup-python@v5
