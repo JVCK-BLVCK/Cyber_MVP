@@ -1,0 +1,375 @@
+"""
+Test configuration and fixtures for CyberS MVP.
+ 
+Fixture design principles:
+  - autouse fixtures apply globally so individual tests stay focused on assertions
+  - patched_scan_dir isolates every file operation to a temp directory
+  - prevent_real_nuclei_execution patches run_nuclei DIRECTLY (not asyncio.to_thread)
+    so that asyncio.to_thread remains functional for save_scan's own use
+"""
+
+import asyncio
+import os
+import json
+
+import pytest 
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+
+from pathlib import Path
+from fastapi.testclient import TestClient
+from app.base import Base
+from unittest.mock import patch, MagicMock, AsyncMock
+
+# Set a test API key in the evironment variable before any tests run, 
+# so that the authentication dependency can retrieve it during tests.
+# This ensures that the auth mechanism is tested with a known valid key 
+# and that tests don't fail due to missing configuration.
+
+os.environ["SCANNER_API_KEY"] = "test-api-key-12345" 
+os.environ["TESTING"] = "true"  # ← enables NullPool in database.py
+
+# Build the TEST_DATABASE_URL from environment variables, with asyncpg driver for async SQLAlchemy support
+_db_user = os.environ.get("DB_USERNAME", "postgres")
+_db_pass = os.environ.get("DB_PASSWORD", "postgres")
+_db_host = os.environ.get("DB_HOST", "localhost")
+_db_port = os.environ.get("DB_PORT", "5432")
+_db_name = os.environ.get("DB_NAME", _db_user)  # Default to username if DB_NAME not set
+
+TEST_DATABASE_URL = (
+    f"postgresql+asyncpg://{_db_user}:{_db_pass}@{_db_host}:{_db_port}/{_db_name}"
+)
+
+
+@pytest.fixture(autouse=True)
+def mock_dns_for_ssrf_check():
+    """
+    Mocks socket.gethostbyname to return a public IP for any hostname.
+    This ensures that _is_safe_host always returns True during tests, 
+    allowing tests to focus on other logic without being blocked by SSRF checks.
+
+        Why this is needed:
+        _is_safe_host() makes a live DNS call to check that a public-looking
+        hostname doesn't secretly resolve to a private IP. Inside the test
+        container (no internet), every external DNS lookup raises gaierror.
+        _is_safe_host treats gaierror as "unsafe" and returns False, causing
+        the validator to reject legitimate URLs like sub.example.com.
+
+    Why this is safe:
+        The SSRF tests (192.168.1.1, 127.0.0.1, 169.254.169.254) all use
+        IP literals. They are caught by Step 4B in validate_url — the
+        ipaddress.ip_address() check — BEFORE _is_safe_host is ever called.
+        Mocking DNS does not affect those tests at all.
+
+    What the mock does:
+        Returns a known public IP (93.184.216.34 = example.com) for any
+        hostname that isn't explicitly private. This simulates what a real
+        DNS server would return for public domains.
+    """
+    ALWAYS_PRIVATE = {
+        "localhost",
+        "ip6-localhost",
+        "ip6-loopback",
+        "broadcasthost"
+    }
+
+    def _fake_gethostbyname(hostname: str) -> str:
+        if hostname in ALWAYS_PRIVATE:
+            return "127.0.0.1"
+        return "93.184.216.34"
+
+    with patch("app.models.socket.gethostbyname", side_effect=_fake_gethostbyname):
+        yield
+
+# ___In_Memory storage for API tests___
+# 
+# API tests prove HTTP routing, response shape, auth, and rate limiting.
+# They do not prove database persistence — that's storage_db's test domain.
+# Using in-memory storage here:
+#   - eliminates database dependency from API tests
+#   - makes tests deterministic regardless of database state
+#   - keeps tests fast (no network I/O)
+
+_scan_storage: dict = {}
+
+async def _mock_save_scan(scan_id: str, scan_data: dict) -> None:
+    """Mock save_scan that stores scan data in an in-memory dictionary."""
+    _scan_storage[scan_id] = scan_data
+
+async def _mock_load_scan(scan_id: str):
+    """Mock load_scan that retrieves scan data from the in-memory dictionary."""
+    return _scan_storage.get(scan_id)
+
+@pytest.fixture(autouse=True)
+def use_in_memory_storage():
+    """
+    Automatically patch save_scan and load_scan to use in-memory storage for all tests.
+    Replaces the real file-based storage functions with mocks that store and retrieve scan data from a Python dictionary.
+    """
+    _scan_storage.clear()  # Clear storage before each test to ensure isolation
+
+    save_mock = AsyncMock(side_effect=_mock_save_scan)
+    load_mock = AsyncMock(side_effect=_mock_load_scan)
+
+    with patch("app.main.save_scan",              new=save_mock), \
+         patch("app.main.load_scan",              new=load_mock), \
+         patch("app.mcp_server.save_scan",        new=save_mock), \
+         patch("app.mcp_server.load_scan",        new=load_mock), \
+         patch("app.storage_db.save_scan",        new=save_mock), \
+         patch("app.storage_db.load_scan",        new=load_mock), \
+         patch("app.tasks.load_scan",             new=load_mock), \
+         patch("app.tasks.save_scan",             new=save_mock):
+        
+        yield _scan_storage
+
+@pytest.fixture(scope="session")
+async def test_engine():
+    """Create test database tables once per test session."""
+    engine = create_async_engine(TEST_DATABASE_URL)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield engine
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+        await engine.dispose()
+
+@pytest.fixture
+async def db_session(test_engine):
+    """Provide a database session that rolls back after each test.
+
+    Rolling back instead of deleting means each test gets a clean
+    database state without the overhead of dropping and recreating tables.
+    This is the standard pattern for database test isolation.
+    
+    """
+    async with test_engine.begin() as conn:
+        session = async_sessionmaker(bind=conn, expire_on_commit=False, class_=AsyncSession)()
+        yield session
+        await session.rollback()
+
+
+# ─── Nuclei execution prevention ─────────────────────────────────────────────
+#
+# CRITICAL: patch run_nuclei directly, NOT asyncio.to_thread.
+#
+# asyncio is a singleton module — every Python module shares the exact same
+# asyncio object. Patching app.mcp_server.asyncio.to_thread patches it globally,
+# which means save_scan's call to asyncio.to_thread(save_scan_sync, ...) also
+# gets silently replaced with a no-op. Result: scan files are never written,
+# load_scan returns None for everything, every test that saves data fails with
+# "TypeError: 'NoneType' object is not subscriptable".
+#
+# Patching run_nuclei directly is the precise intervention:
+#   - asyncio.to_thread is untouched — save_scan works correctly
+#   - run_nuclei is a no-op mock — no real Nuclei execution
+#   - asyncio.create_task in mcp_server receives a thread coroutine wrapping
+#     the mock, schedules it, mock runs synchronously, completes cleanly
+#     — no "coroutine never awaited" warning
+
+
+@pytest.fixture(autouse=True)
+def prevent_real_nuclei_execution():
+    """
+    Patches run_nuclei in both app.main and app.mcp_server.
+    Also patches run_scan_task.delay to prevent real Celery dispatch during tests.
+    Without this, every POST /scan sends a real task to Redis and the Celery Worker executes it,
+    which is not what we want for unit tests.
+    """
+    from app.celery_worker import run_scan_task
+
+    with patch("app.main.run_nuclei"), \
+         patch("app.mcp_server.run_nuclei"), \
+         patch.object(run_scan_task, "apply_async", return_value=MagicMock()), \
+         patch.object(run_scan_task, "delay", return_value=MagicMock(), create=True):  # Prevent real Celery dispatch
+        
+        yield
+
+
+# ___Background task cleanup___
+
+@pytest.fixture(autouse=True)
+def clear_background_tasks():
+    """
+        Clear the task registry after each test.
+        Prevent task state from leaking between tests, which would cause shutdown tests to see
+        tasks from previous tests still registered.
+    """
+    yield
+    from app.tasks import _background_tasks
+    _background_tasks.clear()
+
+
+# ___Rate limter isolation___
+
+@pytest.fixture(autouse=True)
+def reset_rate_limiter():
+    """
+    Disable rate limiting for test by default.
+    
+    All tests share the same client IP so without this,
+    10 POST requests anywhere in the suite exhausts 
+    the limit and all subsequent POSTs get 429s, which is not what we want for most tests.
+
+    Rate imit tests explicitly re-enable  via with_rate_limiting fixture.
+
+    """
+    from app.rate_limiter import limiter
+    limiter.enabled = False 
+    yield
+    limiter.enabled = True 
+
+
+@pytest.fixture
+def with_rate_limiting():
+    """
+    Explicitly enable rate limiting for tests that need to verify it, 
+    since it's disabled by default for most tests by the reset_rate_limiter fixture.
+    Usage: Add with_rate_limiting as a parameter to any test that needs to verify rate limiting behavior,
+    and it will enable the limiter for the duration of that test, 
+    allowing you to test that 429 responses are returned when limits are exceeded.
+
+    used only by rate limit specific tests.
+
+    """
+    from app.rate_limiter import limiter
+    limiter.enabled = True
+    yield 
+    limiter.enabled = False
+
+
+# ___Storage isolation___
+
+@pytest.fixture
+def temp_scan_dir(tmp_path):
+    """Fixture to create a temporary scans directory for testing."""
+    scan_dir = tmp_path / "scans"
+    scan_dir.mkdir()
+    return scan_dir
+
+
+@pytest.fixture
+def patched_scan_dir(temp_scan_dir, monkeypatch):
+    """Fixture to patch the SCAN_DIR in storage module to use the temporary directory."""
+    """Redirects storage.SCAN_DIR to the temporary directory created by temp_scan_dir fixture, 
+    ensuring that all file operations during tests are isolated and do not affect the real filesystem."""
+    import app.storage as storage
+    monkeypatch.setattr(storage, "SCAN_DIR", temp_scan_dir)
+    return temp_scan_dir
+
+
+@pytest.fixture
+def mock_nuclei_success():
+    """Fixture to mock subprocess.run() for a successful Nuclei scan."""
+    # This is the finding Nuclei would write to the output file
+    sample_finding = {
+        "template_id": "CVE-2021-44228",
+        "name": "Log4Shell RCE",
+        "severity": "critical",
+        "host": "https://vulnerable.com",
+        "matched_at": "https://vulnerable.com/api/login"
+        }
+    
+    with patch("app.scanner.subprocess.run") as mock_run:
+        # Mock the behavior of subprocess.run() to write the sample finding to the expected output file
+        # Make subprocess.run return a successful mock result.
+        mock_result = MagicMock()
+        mock_result.returncode = 0
+        mock_result.stderr = ""
+        mock_run.return_value = mock_result
+
+        # patch the file reading in scanner to simulate output 
+        # We patch path.exists to return True and built-in open to return our sample finding as file content
+        with patch("app.scanner.Path.exists", return_value=True):
+            with patch("builtins.open", create=True) as mock_open:
+                # Simulate the content of the output file as a JSONL line with our sample finding
+                mock_open.return_value.__enter__.return_value = [json.dumps(sample_finding) + "\n"]
+                yield {
+                    "sample_finding": sample_finding,
+                    "mock_run": mock_run,
+                    "mock_open": mock_open
+                }
+
+
+@pytest.fixture
+def mock_nuclei_timeout():
+    """Fixture to mock subprocess.run() for a Nuclei scan that times out."""
+    import subprocess
+    with patch("app.scanner.subprocess.run") as mock_run:
+        # Simulate a timeout by having subprocess.run raise a TimeoutExpired exception
+        mock_run.side_effect = subprocess.TimeoutExpired(cmd="nuclei", timeout=300)
+        yield mock_run
+
+
+# ___HTTP test client___
+
+@pytest.fixture
+def client():
+    """
+    Provides a TestClient wired to an Isolated storage directory and auth headers.
+    patched_scan_dir ensures every HTTP request that touches storage
+    writes to the temp directory, not the real filesystem.
+    """
+    from app.main import app
+    with TestClient(
+        app,
+        headers={"X-API-KEY": "test-api-key-12345"}
+    ) as test_client:
+        yield test_client
+    
+
+# ___Sample data fixtures___
+
+@pytest.fixture
+def sample_scan_data():
+    """Returns a dictionary with sample scan metadata and results that can be used in tests to verify correct handling of scan data."""
+    return {
+        "scan_id": "test-scan-123",
+        "target": "https://example.com",
+        "status": "completed",
+        "timestamp": "2024-01-01T12:00:00Z",
+        "error": None,
+        "results": [
+            {
+                "template_id": "CVE-2021-44228",
+                "name": "Log4Shell RCE",
+                "severity": "critical",
+                "host": "https://example.com",
+                "matched_at": "https://example.com/api/login"
+            },
+            {
+                "template_id": "CVE-2020-1472",
+                "name": "Log4Shell RCE",
+                "severity": "critical",
+                "host": "https://example.com",
+                "matched_at": "https://example.com/api/login"
+            }
+        ]
+    }
+
+
+@pytest.fixture
+def sample_empty_scan_data():
+    """Returns a valid completed scan with zero findings - a common real world 
+    scenario that we need to ensure is handled correctly."""
+    return {
+        "scan_id": "test-scan-empty-456",
+        "target": "https://example.com",
+        "status": "completed",
+        "timestamp": "2024-01-01T12:00:00Z",
+        "error": None,
+        "results": []
+    }
+
+
+@pytest.fixture
+def sample_failed_scan_data():
+    """Returns a dictionary with sample scan metadata indicating a failed scan, useful for testing error handling and status reporting."""
+    return {
+        "scan_id": "test-scan-failed-789",
+        "target": "https://example.com",
+        "status": "failed",
+        "timestamp": "2024-01-01T12:00:00Z",
+        "error": "Nuclei scan timed out after 5 minutes",
+        "results": []
+    }
+
+
