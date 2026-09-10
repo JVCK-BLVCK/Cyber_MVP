@@ -149,8 +149,8 @@ jobs:
             - name: Install project dependencies
               run: pip install -r requirements.txt
 
-            - name: Install pip-audit
-              run: pip install pip-audit
+            - name: Install or upgrade pip-audit
+              run: pip install --upgrade pip-audit
 
 
             # pip-audit checks every package in requirements.txt against
