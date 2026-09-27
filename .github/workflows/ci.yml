@@ -70,6 +70,9 @@ jobs:
             
             
             - name: Start PostgreSQL and Redis
+              env: 
+                DB_USERNAME: ${{secrets.DB_USERNAME}}
+                DB_PASSWORD: ${{secrets.DB_PASSWORD}}
               run: |
                 docker compose up -d postgres redis 
                 # wait for health checks to pass 
@@ -77,13 +80,16 @@ jobs:
                 for i in {1..30}; do
                   docker compose exec -T postgres \
                   pg_isready -U ${DB_USERNAME} && break
-                  
+
                   echo "Waiting for PostgreSQL...($i/30)"
                   sleep 2
 
                 done
             
             - name: Run database migrations
+              env: 
+                DB_USERNAME: ${{secrets.DB_USERNAME}}
+                DB_PASSWORD: ${{secrets.DB_PASSWORD}}
               run: |
                 docker compose run --rm migrate \
                 -e DATABASE_URL=postgresql+asyncpg://${DB_USERNAME}:${DB_PASSWORD}@postgres:5432/${DB_USERNAME} \
