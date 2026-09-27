@@ -75,7 +75,9 @@ jobs:
                 # wait for health checks to pass 
                 docker compose exec -T postgres pg_isready -U ${DB_USERNAME} || true
                 for i in {1..30}; do
-                  docker compose exec -T postgres pg_isready -U ${DB_USERNAME} && break
+                  docker compose exec -T postgres \
+                  pg_isready -U ${DB_USERNAME} && break
+                  
                   echo "Waiting for PostgreSQL...($i/30)"
                   sleep 2
 
