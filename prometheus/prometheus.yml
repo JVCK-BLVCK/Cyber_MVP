@@ -1,0 +1,17 @@
+# prometheus/prometheus.yml
+global:
+  scrape_interval: 15s      # scrape every 15 seconds
+  evaluation_interval: 15s  # evaluate alert rules every 15 seconds
+
+scrape_configs:
+
+  # ── Scanner API metrics ───────────────────────────────────────────────
+  - job_name: "cybers-scanner"
+    static_configs:
+      - targets: ["scanner:8000"]
+    metrics_path: "/metrics"
+
+  # ── Node metrics (host system) ────────────────────────────────────────
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]
