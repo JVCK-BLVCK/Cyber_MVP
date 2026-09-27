@@ -76,7 +76,7 @@ jobs:
             
             - name: Start PostgreSQL and Redis
               run: |
-                docker compose up -d -- wait postgres redis 
+                docker compose up -d --wait postgres redis 
 
                 # # wait for health checks to pass 
                 # docker compose exec -T postgres pg_isready -U ${DB_USERNAME} || true
