@@ -73,7 +73,13 @@ jobs:
               run: |
                 docker compose up -d postgres redis 
                 # wait for health checks to pass 
-                sleep 10
+                docker compose exec -T postgres pg_isready -U &{DB_USERNAME} || true
+                for i in {1..30}; do
+                  docker compose exec -T postgres pg_ready -U ${DB_USERNAME} && break
+                  echo "Waiting for PostgreSQL...($i/30)"
+                  sleep 2
+
+                done
             
             - name: Run database migrations
               run: |
@@ -81,14 +87,14 @@ jobs:
                 -e DATABASE_URL=postgresql+asyncpg://${DB_USERNAME}:${DB_PASSWORD}@postgres:5432/${DB_USERNAME} \
                 
 
-            # Update the test step to include database environment
-            - name: Run tests
-              run: | 
-                docker run --rm \
-                  --network cyber_mvp_default \
-                  -e SCANNER_API_KEY=test-api-key-12345 \
-                  -e DATABASE_URL=postgresql+psycopg2://$${DB_USERNAME}:$${DB_PASSWORD}@postgres:5432/${DB_USERNAME} \
-                  -e REDIS_URL=redis://redis:6379/0 \
+            # # Update the test step to include database environment
+            # - name: Run tests
+            #   run: | 
+            #     docker run --rm \
+            #       --network cyber_mvp_default \
+            #       -e SCANNER_API_KEY=test-api-key-12345 \
+            #       -e DATABASE_URL=postgresql+psycopg2://$${DB_USERNAME}:$${DB_PASSWORD}@postgres:5432/${DB_USERNAME} \
+            #       -e REDIS_URL=redis://redis:6379/0 \
 
             # ── Build test image ───────────────────────────────────────────────────────────────
             # We build only the test stage (--target test) not the full image.
