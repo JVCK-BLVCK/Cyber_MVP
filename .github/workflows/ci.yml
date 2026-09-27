@@ -41,6 +41,12 @@ jobs:
         # "latest" tracks GitHub's current LTS Ubuntu release (currently 22.04).
         runs-on: ubuntu-latest
 
+        env:
+          DB_USERNAME: ${{ secrets.DB_USERNAME }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          SCANNER_API_KEY: ${{ secrets.SCANNER_API_KEY }}
+          GRAFANA_PASSWORD: ${{ secrets.GRAFANA_PASSWORD }}
+
         steps:
             # ── Checkout ────────────────────────────────────────────────────────────
             # actions/checkout fetches your repository code onto the runner VM.
@@ -68,32 +74,25 @@ jobs:
             - name: Set up Docker Buildx
               uses: docker/setup-buildx-action@v3
             
-            
             - name: Start PostgreSQL and Redis
-              env: 
-                DB_USERNAME: ${{secrets.DB_USERNAME}}
-                DB_PASSWORD: ${{secrets.DB_PASSWORD}}
               run: |
-                docker compose up -d postgres redis 
-                # wait for health checks to pass 
-                docker compose exec -T postgres pg_isready -U ${DB_USERNAME} || true
-                for i in {1..30}; do
-                  docker compose exec -T postgres \
-                  pg_isready -U ${DB_USERNAME} && break
+                docker compose up -d -- wait postgres redis 
 
-                  echo "Waiting for PostgreSQL...($i/30)"
-                  sleep 2
+                # # wait for health checks to pass 
+                # docker compose exec -T postgres pg_isready -U ${DB_USERNAME} || true
+                # for i in {1..30}; do
+                #   docker compose exec -T postgres \
+                #   pg_isready -U ${DB_USERNAME} && break
 
-                done
+                #   echo "Waiting for PostgreSQL...($i/30)"
+                #   sleep 2
+
+                # done
             
             - name: Run database migrations
-              env: 
-                DB_USERNAME: ${{secrets.DB_USERNAME}}
-                DB_PASSWORD: ${{secrets.DB_PASSWORD}}
               run: |
                 docker compose run --rm migrate \
-                -e DATABASE_URL=postgresql+asyncpg://${DB_USERNAME}:${DB_PASSWORD}@postgres:5432/${DB_USERNAME} \
-                
+                              
 
             # # Update the test step to include database environment
             # - name: Run tests
