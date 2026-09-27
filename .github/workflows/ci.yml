@@ -78,7 +78,7 @@ jobs:
             - name: Run database migrations
               run: |
                 docker compose run --rm 
-                -e DATABASE_URL="postgresql+psycopg2://$${DB_USERNAME}:$${DB_PASSWORD}@postgres:5432/${DB_NAME}" \
+                -e DATABASE_URL=postgresql+asyncpg://${DB_USERNAME}:${DB_PASSWORD}@postgres:5432/${DB_USERNAME} \
                 migrate 
 
             # Update the test step to include database environment
