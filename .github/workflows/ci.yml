@@ -77,7 +77,11 @@ jobs:
             
             - name: Start PostgreSQL and Redis
               env:
+                DB_USERNAME: ${{ secrets.DB_USERNAME }}
+                DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
                 POSTGRES_PASSWORD: ${{ secrets.DB_PASSWORD }}
+                SCANNER_API_KEY: ${{ secrets.SCANNER_API_KEY }}
+                GRAFANA_PASSWORD: ${{ secrets.GRAFANA_PASSWORD }}
               run: |
                   set -euo pipefail
 
@@ -89,6 +93,7 @@ jobs:
                       scanme-postgres 2>/dev/null || true)"
 
                     if [ "$status" = "healthy" ]; then
+                      echo "PostgreSQL IS Healthy"
                       exit 0
                     fi
 

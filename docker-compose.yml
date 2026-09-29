@@ -30,10 +30,11 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${}"]
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME:-scanner} -d ${DB_USERNAME:-scanner}"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      start_period: 10 # ← give PostgreSQL time to initialise first
+      retries: 10  # ← more retries for CI environments
     restart: unless-stopped
 
 
