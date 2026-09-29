@@ -33,7 +33,7 @@ services:
       test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME:-scanner} -d ${DB_USERNAME:-scanner}"]
       interval: 5s
       timeout: 5s
-      start_period: 10 # ← give PostgreSQL time to initialise first
+      start_period: 10s # ← give PostgreSQL time to initialise first
       retries: 10  # ← more retries for CI environments
     restart: unless-stopped
 
