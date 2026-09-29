@@ -75,6 +75,19 @@ jobs:
             - name: Set up Docker Buildx
               uses: docker/setup-buildx-action@v3
             
+
+            - name: Diagnose environment
+              env:
+                DB_USERNAME: ${{ secrets.DB_USERNAME }}
+                DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+
+              run: |
+                echo "DB_USERNAME is set: ${{ secrets.DB_USERNAME != '' }}"
+                echo "DB_PASSWORD is set: ${{ secrets.DB_PASSWORD != '' }}"
+                # Never echo the actual values — they would appear in logs
+                docker compose config | grep POSTGRES
+
+                
             - name: Start PostgreSQL and Redis
               env:
                 DB_USERNAME: ${{ secrets.DB_USERNAME }}
