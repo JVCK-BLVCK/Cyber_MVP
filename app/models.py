@@ -3,61 +3,124 @@ import re
 import socket
 from typing import Optional, List, Dict
 import ipaddress
+from urllib.parse import urlparse
 from pydantic import BaseModel, Field, field_validator
 
 
-def _is_private_ip(ip_str: str) -> bool:
-    """Check if an IP address is private or reserved."""
+_PRIVATE_HOSTNAMES = {"localhost", "ip6-localhost", "ip6-loopback", "broadcasthost"}
+
+
+def _lookup_hostname(hostname: str):
+    """Resolve a hostname without changing DNS behavior elsewhere in the app."""
+    return socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+
+
+def _public_addresses(hostname: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Resolve every address; an empty result is treated as unsafe by the caller."""
     try:
-        ip = ipaddress.ip_address(ip_str)
-        return ip.is_loopback or ip.is_private or ip.is_reserved
+        literal = ipaddress.ip_address(hostname)
+        return [literal]
     except ValueError:
-        return False
-
-
-def _check_ssrf_ip_literal(netloc: str) -> None:
-    """
-    Checks if the netloc contains an IP literal (e.g., 192.168.1.1).
-    Rejects private/internal IP ranges to prevent SSRF attacks.
-    """
-    # Extract host part (remove port if present)
-    host = netloc.split(':')[0]
-    
-    # Check if it's an IP literal (IPv4 or IPv6)
-    try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_loopback or ip.is_private or ip.is_reserved:
-            raise ValueError("IP address is in a private or reserved range, not allowed for security reasons")
-    except ValueError as e:
-        # If it's not a valid IP, that's fine (it's a hostname)
-        # But re-raise if it's our SSRF check error
-        if "not allowed" in str(e):
-            raise
         pass
 
-
-def _is_safe_host(hostname: str) -> bool:
-    """
-    Checks if the given hostname resolves to a public IP address.
-    This is a basic check to prevent SSRF attacks by rejecting private/internal IP ranges.
-    
-    Why each check:
-        is_loopback: Rejects localhost addresses (127.0.0.1, ::1)
-        is_private: Rejects private IP ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)
-        is_reserved: Rejects reserved IP ranges (e.g., 169.254.0.0/16)
-    
-    socket.gaierror is caught to handle cases where the hostname cannot be resolved, which is treated as unsafe.
-
-    """
     try:
+        ascii_hostname = hostname.encode("idna").decode("ascii")
+        answers = _lookup_hostname(ascii_hostname)
+    except (UnicodeError, socket.gaierror, OSError):
+        return []
+
+    # Keep every distinct A/AAAA result. Checking the complete answer set means
+    # a hostname cannot pass merely because its first answer is public while
+    # another answer points into a private or reserved network.
+    addresses: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+    for answer in answers:
         try:
-            ascii_hostname = hostname.encode("idna").decode("ascii")
-        except (UnicodeError, UnicodeDecodeError):
-            ascii_hostname = hostname  # Fallback to original if IDNA encoding fails
-        ip = ipaddress.ip_address(socket.gethostbyname(ascii_hostname))
-        return not (ip.is_loopback or ip.is_private or ip.is_reserved)
-    except (socket.gaierror, ValueError):
-        return False
+            addresses.add(ipaddress.ip_address(answer[4][0].split("%", 1)[0]))
+        except (IndexError, ValueError):
+            continue
+    return sorted(addresses, key=lambda address: (address.version, int(address)))
+
+
+def _parse_public_target(target_url: str):
+    """Validate the target and return its parsed URL and public DNS answers."""
+    try:
+        parsed = urlparse(target_url)
+    except ValueError as exc:
+        raise ValueError("URL is malformed") from exc
+
+    # Validate URL syntax before doing DNS work. In particular, credentials in
+    # the authority could make the apparent hostname differ from the real one.
+    if not all([parsed.scheme, parsed.netloc]):
+        raise ValueError("URL must include scheme (e.g. https:// or http:// )  and domain")
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("URL scheme must be http or https")
+    if re.search(r'[\n\r\x00 ]', target_url):
+        raise ValueError("URL contains invalid characters")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL credentials are not allowed")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("URL contains an invalid port") from exc
+
+    hostname = parsed.hostname or ""
+    normalized_hostname = hostname.lower().rstrip(".")
+    if normalized_hostname in _PRIVATE_HOSTNAMES:
+        raise ValueError(
+            "IP address is in a private or reserved range, not allowed for security reasons"
+        )
+
+    try:
+        ascii_hostname = hostname.encode("idna").decode("ascii")
+    except UnicodeError as exc:
+        raise ValueError("URL contains an invalid hostname") from exc
+
+    # Resolve now and fail closed: DNS errors, empty answers, and any non-global
+    # address reject the whole hostname rather than selecting a safer-looking
+    # answer from a mixed public/private response.
+    addresses = _public_addresses(ascii_hostname)
+    if not addresses or any(not address.is_global for address in addresses):
+        raise ValueError(
+            "URL resolves to a private or reserved range; only globally routable addresses are allowed"
+        )
+
+    return parsed, ascii_hostname, port, addresses
+
+
+def resolve_target_for_scan(target_url: str) -> tuple[str, str | None, str | None, int]:
+    """Pin a hostname to a validated public IP for the duration of a Nuclei scan.
+
+    Nuclei receives a literal IP, so it cannot resolve a hostname again after
+    validation. Host and SNI retain virtual-host routing for DNS-name targets.
+    """
+    parsed, hostname, port, addresses = _parse_public_target(target_url)
+    try:
+        ip_literal = ipaddress.ip_address(parsed.hostname or "")
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        return target_url, None, None, ip_literal.version
+
+    # Choose a deterministic validated address. The caller passes this literal
+    # IP to Nuclei so a second DNS lookup cannot change the connection target.
+    address = addresses[0]
+    ip_text = address.compressed
+    if address.version == 6:
+        ip_text = f"[{ip_text}]"
+
+    default_port = 80 if parsed.scheme == "http" else 443
+    pinned_netloc = ip_text + (f":{port}" if port is not None else "")
+    pinned_url = parsed._replace(netloc=pinned_netloc).geturl()
+
+    # Preserve virtual-host routing after replacing the network destination
+    # with an IP literal: HTTP Host selects the site and TLS SNI selects its cert.
+    host_header = hostname.rstrip(".")
+    if port is not None and port != default_port:
+        host_header = f"{host_header}:{port}"
+    tls_sni = hostname.rstrip(".") if parsed.scheme == "https" else None
+    return pinned_url, host_header, tls_sni, address.version
 
 class ScanRequest(BaseModel):
     """
@@ -82,62 +145,7 @@ class ScanRequest(BaseModel):
     @field_validator('target_url')
     @classmethod
     def validate_url(cls, v: str) -> str:
-        from urllib.parse import urlparse
-
-        # __Step 1: Parse and require scheme and netloc__
-        result = urlparse(v)
-        if not all([result.scheme, result.netloc]):
-            raise ValueError("URL must include scheme (e.g. https:// or http:// )  and domain")
-
-        # __Step 2: Only allow http and https schemes__
-        if result.scheme not in ["http", "https"]:
-            raise ValueError("URL scheme must be http or https")
-        
-        # __Step 3: Block characters that are never valid in any URL context
-        #     Note: &, ?, =, #, +, % are all legitimate URL characters
-        #     We only block things that represent malformed or injected input
-        if re.search(r'[\n\r\x00 ]', v):
-            raise ValueError("URL contains invalid characters")
-
-        # __Step 4: SSRF protection - resolve hostname and reject private/internal ranges
-        hostname = result.hostname or ""     # strips port, lowercases automatically
-
-        # __A) Block Known Private hostnames__
-        PRIVATE_HOSTNAMES = {
-            "localhost",
-            "ip6-localhost",
-            "ip6-loopback",
-            "broadcasthost",
-        }
-        if hostname in PRIVATE_HOSTNAMES:
-            raise ValueError(
-                "IP address is in a private or reserved range, not allowed for security reasons"
-            )
-
-        # __B) Block IP literals that are private/internal__
-        try:
-            ip = ipaddress.ip_address(hostname)
-            if any([
-                ip.is_loopback,        # 127.x.x.x, ::1
-                ip.is_private,         # 10.x, 172.16-31.x, 192.168.x
-                ip.is_reserved,         # IETF reserved blocks
-                ip.is_link_local,       # 169.254.x.x (AWS metadata)
-                ip.is_multicast,        # 224.x - 239.x
-                ip.is_unspecified,      # 0.0.0.0
-                ]):
-                raise ValueError("IP address is in a private or reserved range, not allowed for security reasons")
-
-        except ValueError as e:
-            # If it's not a valid IP, that's fine (it's a hostname)
-            # But re-raise if it's our SSRF check error
-            if "private or reserved range" in str(e):
-                raise     # re-raise our SSRF error
-
-        # __C) Resolve hostname and check if it resolves to a private/internal IP__
-        if not _is_safe_host(hostname):
-            raise ValueError("URL resolves to a private or internal IP address, not allowed for security reasons")
-
-        # __Step 5: Return the validated URL__
+        _parse_public_target(v)
         return v
        
 
