@@ -5,7 +5,7 @@ against the expected value in the environment variable. If the key is missing or
 a 401 Unauthorized response is returned immediately, and the request is not processed further.
 
 """
-import os 
+import hmac
 
 from app.config import settings
 import logging
@@ -92,10 +92,12 @@ async def verify_api_key(api_key: str = Security(API_KEY_HEADER)) -> str:
             detail="Invalid API Key."
         )
     
-    if api_key != expected:
+    # Constant-time comparison reduces timing clues about how much of a
+    # submitted secret matched. Never include the supplied key in this event:
+    # application logs are retained and often copied to shared log systems.
+    if not hmac.compare_digest(api_key.encode("utf-8"), expected.encode("utf-8")):
         logger.warning({
             "event": "authentication_failed; invalid API key provided",
-            "provided_key": api_key,
             "timestamp": datetime.now(timezone.utc).isoformat()
         })
 
