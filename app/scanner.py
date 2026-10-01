@@ -10,6 +10,7 @@ from app.metrics import (
 )
 from datetime import datetime, timezone
 from app.storage_db import save_scan_sync   # sync writer — no asyncio.run()
+from app.models import resolve_target_for_scan
 
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,32 @@ def run_nuclei(scan_id: str, target_url: str):
     error = None
     results: list = []
     proc = None       # explicit None so the TimeoutExpired handler never hits NameError if proc is referenced before assignment
+
+    # Re-resolve in the worker because a queued task may run after DNS changes.
+    # Pinning the result below also prevents another lookup between validation
+    # and Nuclei's connection attempt.
+    try:
+        nuclei_target, host_header, tls_sni, ip_version = resolve_target_for_scan(target_url)
+    except ValueError as exc:
+        error = "Target failed public-address validation immediately before scanning"
+        logger.warning(json.dumps({
+            "event": "scan_target_rejected_on_worker",
+            "scan_id": scan_id,
+            "target": target_url,
+            "reason": str(exc),
+            "timestamp": datetime.now(timezone.utc).isoformat()
+        }))
+        SCANS_TOTAL.labels(status="failed").inc()
+        SCAN_DURATION.observe((datetime.now(timezone.utc) - started).total_seconds())
+        save_scan_sync(scan_id, {
+            "scan_id": scan_id,
+            "target": target_url,
+            "status": status,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "error": error,
+            "results": results,
+        })
+        return
 
     # Increment active scans
     SCANS_ACTIVE.inc()
@@ -49,7 +76,7 @@ def run_nuclei(scan_id: str, target_url: str):
 
     command = [
         "nuclei",
-        "-u", target_url,
+        "-u", nuclei_target,
         "-jsonl",
         "-rate-limit", "10",     # max 10 requests/sec (default is 150)
         "-timeout", "10",        # per-request timeout in seconds
@@ -59,10 +86,21 @@ def run_nuclei(scan_id: str, target_url: str):
         "-exclude", "CVE-2023-2986.yaml,CVE-2024-9487.yaml",
         "-nmhe",
         "-no-interactsh",
+        # A redirect could move the scan to a hostname/IP that did not pass the
+        # public-address check, so keep Nuclei on the validated destination.
+        "-disable-redirects",
         "-exclude-tags", "sqli,sql,sql-injection,injection,blind,time-based,sleep,dos,fuzz,wordpress,wp,ssti,ssrf,oast,xxe,pmpro,apache,lfi,woocommerce",
         "-exclude-type", "code",
         "-disable-unsigned-templates",  
     ]
+
+    command.extend(["-ip-version", str(ip_version)])
+    if host_header:
+        # The socket target is the pinned IP, while Host/SNI keep the intended
+        # DNS virtual host selected at the HTTP and TLS layers.
+        command.extend(["-H", f"Host: {host_header}"])
+    if tls_sni:
+        command.extend(["-sni", tls_sni])
 
     
     try: 
@@ -240,6 +278,4 @@ def run_nuclei(scan_id: str, target_url: str):
 
         # Decrement active scans
         SCANS_ACTIVE.dec()
-        
 
-    
