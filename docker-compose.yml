@@ -5,15 +5,35 @@ services:
   # ── Nginx reverse proxy ────────────────────────────────────────────────
   nginx:
     image: nginx:1.27-alpine
+    container_name: cybers-nginx-bootstrap
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx-bootstrap.conf:/etc/nginx/nginx.conf:ro
+      - certbot_webroot:/var/www/certbot:ro
+      - nginx_logs:/var/log/nginx
+    depends_on:
+      scanner:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Initial HTTP-only server for ACME HTTP-01 certificate issuance.
+  # It owns host port 80 while the certificate is created; stop it after
+  # certbot-init succeeds because nginx-tls needs that same port afterward.
+  nginx-tls:
+    image: nginx:1.27-alpine
     container_name: cybers-nginx
+    profiles: ["tls"]
     ports:
       - "80:80"
       - "443:443"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/reload-on-cert-change.sh:/usr/local/bin/reload-on-cert-change.sh:ro
       - certbot_webroot:/var/www/certbot:ro
       - certbot_certs:/etc/letsencrypt:ro
       - nginx_logs:/var/log/nginx
+    command: ["/bin/sh", "/usr/local/bin/reload-on-cert-change.sh"]
     depends_on:
       scanner:
         condition: service_healthy
@@ -44,7 +64,8 @@ services:
     container_name: scanme-redis
     command: redis-server
     ports:
-      - "6379:6379"
+      # Host-only access for local debugging; services use the Compose network.
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -84,7 +105,9 @@ services:
     container_name: scanme
 
     ports:
-      - "8000:8000"
+      # Host-only development access; publishing on all interfaces would let
+      # remote clients bypass Nginx's TLS and edge request limits.
+      - "127.0.0.1:8000:8000"
 
     environment:
       - SCANNER_API_KEY=${SCANNER_API_KEY}
@@ -92,6 +115,13 @@ services:
       - DATABASE_URL_SYNC=postgresql://${DB_USERNAME}:${DB_PASSWORD}@postgres:5432/${DB_USERNAME}
       - REDIS_URL=redis://redis:6379/0
 
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c",
@@ -133,7 +163,8 @@ services:
     image: prom/prometheus:v2.54.0
     container_name: cybers-prometheus
     ports:
-      - "9090:9090"
+      # Admin UI is available only from the Docker host.
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus_data:/prometheus
@@ -148,7 +179,8 @@ services:
     image: grafana/grafana:11.2.0
     container_name: cybers-grafana
     ports:
-      - "3000:3000"
+      # Admin UI is available only from the Docker host.
+      - "127.0.0.1:3000:3000"
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD}
       GF_USERS_ALLOW_SIGN_UP:     "false"
@@ -162,15 +194,39 @@ services:
 
 
   # ── Certbot (TLS) ──────────────────────────────────────────────────────
+  certbot-init:
+    image: certbot/certbot:v2.11.0
+    profiles: ["tls-bootstrap"]
+    environment:
+      DOMAIN: ${DOMAIN:-}
+      CERTBOT_EMAIL: ${CERTBOT_EMAIL:-}
+    volumes:
+      # These named volumes are shared with bootstrap/TLS Nginx: one carries
+      # HTTP-01 tokens, the other keeps issued and renewed certificate files.
+      - certbot_webroot:/var/www/certbot
+      - certbot_certs:/etc/letsencrypt
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        test -n "$$DOMAIN" || { echo "Set DOMAIN in .env" >&2; exit 2; }
+        test -n "$$CERTBOT_EMAIL" || { echo "Set CERTBOT_EMAIL in .env" >&2; exit 2; }
+        certbot certonly --webroot --webroot-path /var/www/certbot \
+          --cert-name scanme --domain "$$DOMAIN" --email "$$CERTBOT_EMAIL" \
+          --agree-tos --no-eff-email --non-interactive
+
+  # Certbot renews the webroot-issued certificate; nginx-tls reloads when its
+  # certificate symlink changes so renewed certificates are served immediately.
   certbot:
     image: certbot/certbot:v2.11.0
     container_name: cybers-certbot
+    profiles: ["tls"]
     volumes:
       - certbot_webroot:/var/www/certbot
       - certbot_certs:/etc/letsencrypt
-    # Run manually: docker compose run --rm certbot certonly
-    # Renewal is automatic via the entrypoint
-    entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew; sleep 12h & wait $${!}; done'"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "while :; do certbot renew --quiet; sleep 12h & wait $${!}; done"
+    restart: unless-stopped
 
 
   # ___Testing service___
