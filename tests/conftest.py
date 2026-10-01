@@ -11,6 +11,7 @@ Fixture design principles:
 import asyncio
 import os
 import json
+import socket
 
 import pytest 
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
@@ -43,21 +44,21 @@ TEST_DATABASE_URL = (
 @pytest.fixture(autouse=True)
 def mock_dns_for_ssrf_check():
     """
-    Mocks socket.gethostbyname to return a public IP for any hostname.
+    Mocks socket.getaddrinfo to return a public IP for any hostname.
     This ensures that _is_safe_host always returns True during tests, 
     allowing tests to focus on other logic without being blocked by SSRF checks.
 
         Why this is needed:
-        _is_safe_host() makes a live DNS call to check that a public-looking
+        _public_addresses() makes a live DNS call to check that a public-looking
         hostname doesn't secretly resolve to a private IP. Inside the test
         container (no internet), every external DNS lookup raises gaierror.
-        _is_safe_host treats gaierror as "unsafe" and returns False, causing
+        _public_addresses treats gaierror as "unsafe" and returns an empty list, causing
         the validator to reject legitimate URLs like sub.example.com.
 
     Why this is safe:
         The SSRF tests (192.168.1.1, 127.0.0.1, 169.254.169.254) all use
-        IP literals. They are caught by Step 4B in validate_url — the
-        ipaddress.ip_address() check — BEFORE _is_safe_host is ever called.
+        IP literals. They are classified directly by ipaddress without a DNS
+        query, so this mock does not change those test results.
         Mocking DNS does not affect those tests at all.
 
     What the mock does:
@@ -72,12 +73,14 @@ def mock_dns_for_ssrf_check():
         "broadcasthost"
     }
 
-    def _fake_gethostbyname(hostname: str) -> str:
+    def _fake_getaddrinfo(hostname: str, *args, **kwargs):
         if hostname in ALWAYS_PRIVATE:
-            return "127.0.0.1"
-        return "93.184.216.34"
+            address = "127.0.0.1"
+        else:
+            address = "93.184.216.34"
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (address, 0))]
 
-    with patch("app.models.socket.gethostbyname", side_effect=_fake_gethostbyname):
+    with patch("app.models._lookup_hostname", side_effect=_fake_getaddrinfo):
         yield
 
 # ___In_Memory storage for API tests___
